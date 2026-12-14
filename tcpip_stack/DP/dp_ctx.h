@@ -7,6 +7,7 @@
 typedef struct ll_event_dispatcher_ ll_event_dispatcher_t;
 typedef struct ll_pkt_q_ ll_pkt_q_t;
 typedef struct dp_intf_ dp_intf_t;
+struct rte_mempool;
 
 typedef struct dp_ctx_ {
 
@@ -26,6 +27,9 @@ typedef struct dp_ctx_ {
 
     /* Critical Priority Work Queue : Accept show work from CLI thread */
     ll_pkt_q_t *show_cli_wq;
+
+    /* Array of mempool buffer, indexed by Numa Node IDs*/
+    struct rte_mempool **mbuf_pools;
 
 } dp_ctx_t;
 
