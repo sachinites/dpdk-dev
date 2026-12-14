@@ -13,9 +13,12 @@ extern void DPDK_LoadInterfaces();
 /* A Nw device has one instance of CP and DP */
 cp_ctx_t cp_ctx;
 dp_ctx_t dp_ctx;
+
 extern int cprintf (const char* format, ...) ;
 extern void std_lib_init (int (*)(const char *format, ...)) ;
 extern void nw_init_cli();
+void DPDK_ConfigureInterfaces(dp_ctx_t *dp_ctx);
+void DPDK_PollInterfaces(dp_ctx_t *dp_ctx);
 
 int main(int argc, char *argv[])
 {
@@ -46,6 +49,16 @@ int main(int argc, char *argv[])
         and Data plane representation of the interfaces */
     DPDK_LoadInterfaces();
 
+    cprintf ("Wait for all detected Interfaces to reconcile with Data-path...\n");
+
+    for (int i = 0; i < 20; i++) {
+        usleep(100000);
+        cprintf(". ");
+        refresh();
+    }
+
+    DPDK_ConfigureInterfaces(&dp_ctx);
+    DPDK_PollInterfaces(&dp_ctx);
 
     libcli_init_done ();
     cli_start_shell(); 

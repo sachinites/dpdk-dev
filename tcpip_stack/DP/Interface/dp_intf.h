@@ -15,6 +15,9 @@ typedef struct dp_intf_ {
     alignas(8) bool is_up;
     alignas(8) mac_addr_t mac_add;
 
+    uint16_t dpdk_max_rx_queues;
+    uint16_t dpdk_max_tx_queues;
+
 } __attribute__((aligned(8))) dp_intf_t;;
 
 
