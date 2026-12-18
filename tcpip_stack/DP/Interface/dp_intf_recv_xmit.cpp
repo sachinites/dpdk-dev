@@ -183,7 +183,11 @@ DPDK_PollInterfaces(dp_ctx_t *dp_ctx) {
     uint16_t map_count = 0;
     cpu_port_map_t *map = Linux_dpdk_build_cpu_port_map(dp_ctx, &map_count);
 
-    if (!map || map_count == 0) return;
+    if (!map || map_count == 0) {
+
+        cprintf ("\nError : No CPU <--> Port Mapping found\n");
+        return;
+    }
 
     /* print the CPU port mapping */
     cprintf ("CPU -> Port Mapping (%u CPUs) :\n", map_count);
