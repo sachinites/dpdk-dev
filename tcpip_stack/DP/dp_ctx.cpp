@@ -256,8 +256,3 @@ DPDK_ConfigureInterfaces(dp_ctx_t *dp_ctx) {
 }
 
 
-void 
-DPDK_PollInterfaces(dp_ctx_t *dp_ctx) {
-
-    // Implementation for polling interfaces
-}
