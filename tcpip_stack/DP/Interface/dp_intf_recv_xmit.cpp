@@ -9,6 +9,7 @@
 #include <rte_ethdev.h>
 #include <rte_mbuf.h>
 #include <rte_ether.h>
+#include <rte_spinlock.h>
 
 #include "../../libs/Numa/Numa.h"
 #include "../dp_ctx.h"
