@@ -12,7 +12,7 @@ struct rte_mempool;
 typedef struct dp_ctx_ {
 
      /* Give some Name to this NW Dev*/
-     alignas(8) char dev_name[32];
+    alignas(8) char dev_name[32];
 
     /* IPV4 Router ID for a Routing device */
     alignas(8) uint32_t dev_id;

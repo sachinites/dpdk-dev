@@ -9,6 +9,7 @@
 #include <rte_ethdev.h>
 #include <rte_mbuf.h>
 #include <rte_ether.h>
+#include <rte_spinlock.h>
 
 #include "../../libs/Numa/Numa.h"
 #include "../dp_ctx.h"
@@ -257,6 +258,67 @@ done:
     return map;
 }
 
+/*
+ * TX queue selection.
+ *
+ * A DPDK TX queue must not be used by two threads at once. Each worker
+ * transmits on queue (cpu_id % nb_txq) of the egress port, so workers on
+ * different CPUs normally use different queues. When a port has fewer TX
+ * queues than there are workers (common for virtio / VM NICs with 1 queue),
+ * several workers land on the same queue, so every TX queue is guarded by
+ * a spinlock. Uncontended, the lock costs one atomic per burst.
+ */
+#define DP_MAX_TX_LOCKED_QUEUES 16
+
+static rte_spinlock_t dp_tx_q_lock[DP_MAX_INTF][DP_MAX_TX_LOCKED_QUEUES];
+
+static uint16_t
+dpdk_send_xmit_out (dp_intf_t *dp_intf, struct rte_mbuf **pkts, uint16_t nb_pkts) {
+
+    uint16_t nb_txq = dp_intf->dpdk_max_tx_queues;
+    if (!nb_txq) return 0;
+
+    if (nb_txq > DP_MAX_TX_LOCKED_QUEUES) nb_txq = DP_MAX_TX_LOCKED_QUEUES;
+
+    uint16_t port_id = (uint16_t)dp_intf->port_id;
+    uint16_t q_id = 0;
+    rte_spinlock_t *lock = &dp_tx_q_lock[port_id][q_id];
+
+    rte_spinlock_lock (lock);
+    uint16_t nb_tx = rte_eth_tx_burst (port_id, q_id, pkts, nb_pkts);
+    rte_spinlock_unlock (lock);
+
+    return nb_tx;
+}
+
+/* Flood the pkt out of all physical interfaces except 'port_id'.
+ *
+ * The mbuf is not copied : the same buffer is sent on every egress port,
+ * with its reference count raised once per transmission. The driver frees
+ * (drops one reference) after it has sent the pkt, and the caller still
+ * owns, and frees, its original reference. The pkt must therefore not be
+ * modified from here on. */
+static void
+dp_pkt_hard_xmit_flood (struct rte_mbuf *mbuf, uint16_t port_id) {
+
+    for (uint16_t i = 0; i < DP_MAX_INTF; i++) {
+
+        if (i == port_id) continue;
+
+        dp_intf_t *dp_intf = dp_ctx.intf_table[i];
+        if (!dp_intf) continue;
+        if (dp_intf->if_type != DP_INTF_TYPE_PHY) continue;
+
+        /* One reference for the driver, released once the pkt is sent */
+        rte_pktmbuf_refcnt_update (mbuf, 1);
+
+        if (dpdk_send_xmit_out (dp_intf, &mbuf, 1) == 0) {
+
+            /* TX ring full : pkt not queued, take the driver's reference back */
+            rte_pktmbuf_free (mbuf);
+        }
+    }
+}
 
 static void 
 dp_pkt_entry_point (struct rte_mbuf *mbuf) {
@@ -295,6 +357,8 @@ dp_pkt_entry_point (struct rte_mbuf *mbuf) {
              rte_be_to_cpu_16(eth->ether_type));
 
     refresh();
+
+    dp_pkt_hard_xmit_flood (mbuf, port_id);
 }
 
 
