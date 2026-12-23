@@ -257,6 +257,37 @@ done:
     return map;
 }
 
+static uint16_t
+dpdk_send_xmit_out (dp_intf_t *dp_intf, struct rte_mbuf **pkts, uint16_t nb_pkts) {
+
+    uint16_t port_id = (uint16_t)dp_intf->port_id;
+    uint16_t q_id = dp_intf->tx_q_selector;
+    uint16_t nb_tx = rte_eth_tx_burst (port_id, q_id, pkts, nb_pkts);
+    dp_intf->tx_q_selector++;
+    dp_intf->tx_q_selector = dp_intf->tx_q_selector % dp_intf->dpdk_max_tx_queues;
+    return nb_tx;
+}
+
+/* Flood the pkt out of all physical interfaces except 'port_id'.
+ *
+ * The mbuf is not copied : the same buffer is sent on every egress port,
+ * with its reference count raised once per transmission. The driver frees
+ * (drops one reference) after it has sent the pkt, and the caller still
+ * owns, and frees, its original reference. The pkt must therefore not be
+ * modified from here on. */
+static void
+dp_pkt_hard_xmit_flood (struct rte_mbuf *mbuf, uint16_t port_id) {
+
+    for (uint16_t i = 0; i < DP_MAX_INTF; i++) {
+
+        if (i == port_id) continue;
+
+        dp_intf_t *dp_intf = dp_ctx.intf_table[i];
+        if (!dp_intf) continue;
+        if (dp_intf->if_type != DP_INTF_TYPE_PHY) continue;
+        dpdk_send_xmit_out (dp_intf, &mbuf, 1);
+    }
+}
 
 static void 
 dp_pkt_entry_point (struct rte_mbuf *mbuf) {
@@ -295,6 +326,8 @@ dp_pkt_entry_point (struct rte_mbuf *mbuf) {
              rte_be_to_cpu_16(eth->ether_type));
 
     refresh();
+
+    dp_pkt_hard_xmit_flood (mbuf, port_id);
 }
 
 
