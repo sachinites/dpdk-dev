@@ -264,23 +264,18 @@ dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
 
     int rc = 0;
 
-    #ifdef USE_DPDK
-
     /* Atomically claim a ticket from a free-running counter, then derive
        the queue locally. Every thread gets its own private qid, which is
        used for lock, tx and unlock alike. The counter is never wrapped
        explicitly; uint32 overflow is well-defined and harmless here. */
-    uint16_t qid = (uint16_t)(__atomic_fetch_add(&dp_intf->tx_queue_selector,
+    uint16_t qid = (uint16_t)(__atomic_fetch_add(&dp_intf->tx_q_selector,
                                 1, __ATOMIC_RELAXED) % dp_intf->dpdk_max_tx_queues);
 
     rte_spinlock_lock(dp_intf->tx_q_spinlock[qid]);
 
-    rc = rte_eth_tx_burst(dp_intf_get_dpdk_port_id(dp_intf),
-                     qid, &mbuf, 1);
+    rc = rte_eth_tx_burst(dp_intf->port_id, qid, &mbuf, 1);
 
     rte_spinlock_unlock(dp_intf->tx_q_spinlock[qid]);
-    
-    #endif
 
     return rc;
 }
@@ -302,7 +297,7 @@ dp_pkt_hard_xmit_flood (struct rte_mbuf *mbuf, uint16_t port_id) {
         dp_intf_t *dp_intf = dp_ctx.intf_table[i];
         if (!dp_intf) continue;
         if (dp_intf->if_type != DP_INTF_TYPE_PHY) continue;
-        dpdk_send_xmit_out (dp_intf, &mbuf, 1);
+        dpdk_send_xmit_out (dp_intf, mbuf);
     }
 }
 

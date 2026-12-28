@@ -2,6 +2,8 @@
 #define __DP_INTF__
 
 #include <cstdint>
+#include <rte_spinlock.h>
+
 #include "intf_const.h"
 #include "../../libs/common/cmn_struct.h"
 
@@ -19,7 +21,6 @@ typedef struct dp_intf_ {
     alignas(8) uint16_t dpdk_max_tx_queues;
     alignas(8) uint8_t tx_q_selector;
 
-    alignas(8) uint8_t tx_q_selector;
     alignas(8) rte_spinlock_t **tx_q_spinlock;
 
 } __attribute__((aligned(8))) dp_intf_t;;

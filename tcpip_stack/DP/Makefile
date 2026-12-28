@@ -9,7 +9,10 @@ SRC     := dp_ctx.cpp \
 OBJ     := $(SRC:.cpp=.o)
 
 CXX     := g++
-CXXFLAGS := -g -O2 -Wall -Wextra -I. -I../libs
+PKG_CONFIG  ?= pkg-config
+DPDK_CFLAGS := $(shell $(PKG_CONFIG) --cflags libdpdk)
+
+CXXFLAGS := -g -O2 -Wall -Wextra -I. -I../libs $(DPDK_CFLAGS)
 
 AR      := ar
 ARFLAGS := rcs

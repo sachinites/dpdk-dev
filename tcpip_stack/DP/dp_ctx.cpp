@@ -244,9 +244,11 @@ dpdk_port_configure(dp_intf_t *dp_intf,
         assert(!rc);
     }
 
+    #if 1
     dp_init_tx_q_spinlocks (dp_intf,
                             port_numa_node, 
                             dev_info.max_tx_queues);
+    #endif
 
     /* Step 8: Start the device. Programs the hardware with all queue and
        config info from above. After this the NIC is live — it can receive
