@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include <rte_ethdev.h>
+#include <rte_malloc.h>
 
 #include "dp_ctx.h"
 #include "dp_const.h"
@@ -118,6 +119,37 @@ init_dp_ctx(dp_ctx_t *dp_ctx, const char *dev_name)
     dp_init_pkt_mbuf_memory_pools(dp_ctx);
 }
 
+/* Initialize spinlocks per Tx Queue */
+static void 
+dp_init_tx_q_spinlocks (dp_intf_t *dp_intf,
+                        int port_numa_node, 
+                        uint16_t max_tx_queues) {
+
+    uint16_t i;
+    assert (dp_intf->tx_q_spinlock == NULL);
+
+    /* Allocate an Array */
+    dp_intf->tx_q_spinlock = (rte_spinlock_t **)rte_calloc_socket(
+                    NULL,  
+                    max_tx_queues, 
+                    sizeof (rte_spinlock_t *),
+                    RTE_CACHE_LINE_SIZE, port_numa_node);
+
+    assert (dp_intf->tx_q_spinlock);
+
+    /* Now allocate actual spinlocks*/
+    for (i = 0; i <  max_tx_queues; i++) {
+
+        dp_intf->tx_q_spinlock[i] = (rte_spinlock_t *)rte_malloc_socket(
+                    NULL,
+                    sizeof (rte_spinlock_t ),
+                    RTE_CACHE_LINE_SIZE, port_numa_node);
+        
+        assert (dp_intf->tx_q_spinlock[i]);
+        rte_spinlock_init(dp_intf->tx_q_spinlock[i]);
+    }
+}
+
 /*
  * dpdk_port_configure - Initialize and start a single DPDK-managed Ethernet port.
  *
@@ -211,6 +243,10 @@ dpdk_port_configure(dp_intf_t *dp_intf,
                                     NULL);
         assert(!rc);
     }
+
+    dp_init_tx_q_spinlocks (dp_intf,
+                            port_numa_node, 
+                            dev_info.max_tx_queues);
 
     /* Step 8: Start the device. Programs the hardware with all queue and
        config info from above. After this the NIC is live — it can receive

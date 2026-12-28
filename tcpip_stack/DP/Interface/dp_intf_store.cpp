@@ -38,6 +38,7 @@ dp_create_interface (uint32_t port_id, uint32_t iftype,
     intf->dpdk_max_rx_queues = 0;
     intf->dpdk_max_tx_queues = 0;
     intf->tx_q_selector = 0;
+    intf->tx_q_spinlock = NULL;
 
     return intf;
 }

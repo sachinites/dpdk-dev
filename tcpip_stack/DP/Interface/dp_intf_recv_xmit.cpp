@@ -258,15 +258,31 @@ done:
     return map;
 }
 
-static uint16_t
-dpdk_send_xmit_out (dp_intf_t *dp_intf, struct rte_mbuf **pkts, uint16_t nb_pkts) {
 
-    uint16_t port_id = (uint16_t)dp_intf->port_id;
-    uint16_t q_id = dp_intf->tx_q_selector;
-    uint16_t nb_tx = rte_eth_tx_burst (port_id, q_id, pkts, nb_pkts);
-    dp_intf->tx_q_selector++;
-    dp_intf->tx_q_selector = dp_intf->tx_q_selector % dp_intf->dpdk_max_tx_queues;
-    return nb_tx;
+static int 
+dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
+
+    int rc = 0;
+
+    #ifdef USE_DPDK
+
+    /* Atomically claim a ticket from a free-running counter, then derive
+       the queue locally. Every thread gets its own private qid, which is
+       used for lock, tx and unlock alike. The counter is never wrapped
+       explicitly; uint32 overflow is well-defined and harmless here. */
+    uint16_t qid = (uint16_t)(__atomic_fetch_add(&dp_intf->tx_queue_selector,
+                                1, __ATOMIC_RELAXED) % dp_intf->dpdk_max_tx_queues);
+
+    rte_spinlock_lock(dp_intf->tx_q_spinlock[qid]);
+
+    rc = rte_eth_tx_burst(dp_intf_get_dpdk_port_id(dp_intf),
+                     qid, &mbuf, 1);
+
+    rte_spinlock_unlock(dp_intf->tx_q_spinlock[qid]);
+    
+    #endif
+
+    return rc;
 }
 
 /* Flood the pkt out of all physical interfaces except 'port_id'.
