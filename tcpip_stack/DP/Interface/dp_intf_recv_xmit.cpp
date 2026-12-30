@@ -275,6 +275,9 @@ dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
 
     rc = rte_eth_tx_burst(dp_intf->port_id, qid, &mbuf, 1);
 
+    if (unlikely(rc == 0)) {
+        rte_pktmbuf_free(mbuf);
+    }
     rte_spinlock_unlock(dp_intf->tx_q_spinlock[qid]);
 
     return rc;
@@ -282,11 +285,12 @@ dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
 
 /* Flood the pkt out of all physical interfaces except 'port_id'.
  *
- * The mbuf is not copied : the same buffer is sent on every egress port,
- * with its reference count raised once per transmission. The driver frees
- * (drops one reference) after it has sent the pkt, and the caller still
- * owns, and frees, its original reference. The pkt must therefore not be
- * modified from here on. */
+ * The mbuf is not copied : the same buffer is sent on every egress port, so
+ * it must not be modified from here on.
+ *
+ * Takes over the caller's mbuf reference : the caller must not touch, or
+ * free, the mbuf afterwards. Each egress port gets a reference of its own,
+ * which dpdk_send_xmit_out uses up whether the pkt is sent or dropped. */
 static void
 dp_pkt_hard_xmit_flood (struct rte_mbuf *mbuf, uint16_t port_id) {
 
@@ -297,8 +301,13 @@ dp_pkt_hard_xmit_flood (struct rte_mbuf *mbuf, uint16_t port_id) {
         dp_intf_t *dp_intf = dp_ctx.intf_table[i];
         if (!dp_intf) continue;
         if (dp_intf->if_type != DP_INTF_TYPE_PHY) continue;
+
+        rte_mbuf_refcnt_update (mbuf, 1);
         dpdk_send_xmit_out (dp_intf, mbuf);
     }
+
+    /* Release the caller's reference */
+    rte_pktmbuf_free (mbuf);
 }
 
 static void 
@@ -311,16 +320,23 @@ dp_pkt_entry_point (struct rte_mbuf *mbuf) {
        the index into dp_ctx.intf_table (see DPDK_ConfigureInterfaces) */
     uint16_t port_id = mbuf->port;
 
-    if (port_id >= DP_MAX_INTF) return;
+    if (port_id >= DP_MAX_INTF) {
+        rte_pktmbuf_free(mbuf);
+        return;
+    }
 
     dp_intf_t *dp_intf = dp_ctx.intf_table[port_id];
-    if (!dp_intf) return;
+    if (!dp_intf) {
+        rte_pktmbuf_free(mbuf);
+        return;
+    }
 
     /* print the packet recvd on this interface */
     uint32_t pkt_len = rte_pktmbuf_pkt_len(mbuf);
 
     if (rte_pktmbuf_data_len(mbuf) < sizeof (struct rte_ether_hdr)) {
         cprintf ("Error : %s : Invalid pkt len = %u recvd, pkt ignored\n", dp_intf->if_name, pkt_len);
+        rte_pktmbuf_free(mbuf);
         return;
     }
 
@@ -378,7 +394,6 @@ dpdk_dp_pkt_entry_thread_function (void *arg) {
                     
                     mbuf = bufs[i];
                     dp_pkt_entry_point (mbuf);
-                    rte_pktmbuf_free(mbuf);
                 }
             }
         }
