@@ -17,7 +17,10 @@ CXXFLAGS := -g -O2 -Wall -Wextra -I. -I../libs $(DPDK_CFLAGS)
 AR      := ar
 ARFLAGS := rcs
 
-.PHONY: all clean
+DPDK_LIBS   := $(shell $(PKG_CONFIG) --libs libdpdk)
+TEST    := Interface/dp_core_alloc_test.exe
+
+.PHONY: all clean test
 
 all: $(LIB)
 
@@ -27,5 +30,12 @@ $(LIB): $(OBJ)
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+# Core allocation tests : no NIC, hugepages or root needed
+$(TEST): Interface/dp_core_alloc_test.cpp Interface/dp_intf_recv_xmit.cpp
+	$(CXX) $(CXXFLAGS) $< -o $@ $(DPDK_LIBS) -lncurses
+
+test: $(TEST)
+	./$(TEST)
+
 clean:
-	rm -f $(OBJ) $(LIB)
+	rm -f $(OBJ) $(LIB) $(TEST)

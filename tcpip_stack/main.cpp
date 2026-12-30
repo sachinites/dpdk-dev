@@ -18,7 +18,10 @@ extern int cprintf (const char* format, ...) ;
 extern void std_lib_init (int (*)(const char *format, ...)) ;
 extern void nw_init_cli();
 void DPDK_ConfigureInterfaces(dp_ctx_t *dp_ctx);
-void DPDK_PollInterfaces(dp_ctx_t *dp_ctx);
+
+typedef struct cpu_tx_port_map_ cpu_tx_port_map_t;
+cpu_tx_port_map_t *DPDK_run_TX_Worker_Threads(dp_ctx_t *dp_ctx, uint8_t *count);
+void DPDK_PollInterfaces(dp_ctx_t *dp_ctx, const cpu_tx_port_map_t *tx_map, uint8_t tx_map_count);
 
 int main(int argc, char *argv[])
 {
@@ -58,7 +61,14 @@ int main(int argc, char *argv[])
     }
 
     DPDK_ConfigureInterfaces(&dp_ctx);
-    DPDK_PollInterfaces(&dp_ctx);
+
+    uint8_t tx_map_count = 0;
+    cpu_tx_port_map_t *tx_map = DPDK_run_TX_Worker_Threads(&dp_ctx, &tx_map_count);
+
+    /* tx_map tells DPDK_PollInterfaces which cores are already taken by TX
+        worker threads, so that it does not run RX worker threads on them */
+    DPDK_PollInterfaces(&dp_ctx, tx_map, tx_map_count);
+    free(tx_map);
 
     libcli_init_done ();
     cli_start_shell(); 

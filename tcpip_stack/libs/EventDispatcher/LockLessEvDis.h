@@ -82,6 +82,7 @@ struct ll_event_dispatcher_ {
     struct rte_ring *ready_q[LL_TASK_PRIORITY_MAX];
 
     std::atomic<LL_EV_DISPATCHER_STATE> ev_dis_state;
+    LL_EV_DISPATCHER_MODE mode; /* set by run(), constant while thread runs */
 
     pthread_mutex_t ev_dis_mutex;
     pthread_cond_t ev_dis_cond_wait;
