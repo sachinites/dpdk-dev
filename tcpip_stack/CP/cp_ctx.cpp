@@ -29,7 +29,7 @@ init_cp_ctx(cp_ctx_t *cp_ctx, const char *dev_name)
                         cli_wq_cbk, LL_TASK_PRIORITY_CONFIG_CLI,
                         unified_cli_data_free);
 
-    ll_event_dispatcher_run(cp_ctx->cp_ev_dis);
+    ll_event_dispatcher_run(cp_ctx->cp_ev_dis, LL_EV_DIS_MODE_EVENT);
 
     /* Should be integer multiple of 32*/
     bitmap_init(&cp_ctx->if_index_bm, MAX_INTF_INDEX + 1);

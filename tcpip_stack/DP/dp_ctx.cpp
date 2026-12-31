@@ -38,6 +38,7 @@ dp_mbuf_pool_max_size_for_numa(int numa_node)
 {
     uint16_t n_ports = rte_eth_dev_count_avail();
     uint32_t rx_ring_mbufs = 0;
+    uint32_t tx_ring_mbufs = 0;
     struct rte_eth_dev_info dev_info;
 
     for (uint16_t pid = 0; pid < n_ports; pid++) {
@@ -51,9 +52,10 @@ dp_mbuf_pool_max_size_for_numa(int numa_node)
             continue;
 
         rx_ring_mbufs += (uint32_t)dev_info.max_rx_queues * DP_DPDK_RX_RING_SIZE;
+        tx_ring_mbufs += (uint32_t)dev_info.max_tx_queues * DP_DPDK_TX_RING_SIZE;
     }
 
-    uint32_t total = rx_ring_mbufs + DP_MBUF_POOL_GRACE;
+    uint32_t total = rx_ring_mbufs + tx_ring_mbufs + DP_MBUF_POOL_GRACE;
     if (total < DP_MBUF_POOL_MIN_SIZE)
         total = DP_MBUF_POOL_MIN_SIZE;
 
@@ -113,7 +115,7 @@ init_dp_ctx(dp_ctx_t *dp_ctx, const char *dev_name)
         cli_wq_cbk, LL_TASK_PRIORITY_OPERATIONAL_CLI,
         unified_cli_data_free);
 
-    ll_event_dispatcher_run(dp_ctx->dp_ev_dis);
+    ll_event_dispatcher_run(dp_ctx->dp_ev_dis, LL_EV_DIS_MODE_EVENT);
 
     /* Initialize packet mbuf memory pools for all Numa Nodes */
     dp_init_pkt_mbuf_memory_pools(dp_ctx);

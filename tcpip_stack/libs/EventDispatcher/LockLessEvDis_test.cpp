@@ -11,6 +11,7 @@
  *                  ./ll_ev_dis_test.exe 3            (only demo 3)
  *                  ./ll_ev_dis_test.exe 0 4          (all demos, scale=4)
  *                  ./ll_ev_dis_test.exe 12           (primed arg / auto-free)
+ *                  ./ll_ev_dis_test.exe 13           (poll mode)
  *
  * =====================================================================================
  */
@@ -136,7 +137,7 @@ demo1_basic(void) {
         qs[q] = ll_pkt_q_create(ev_dis, d1_pkt_receiver);
         CHECK(qs[q], "q%d", q);
     }
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     uint64_t expected_bytes = 0;
     for (int q = 0; q < n_queues; q++) {
@@ -240,7 +241,7 @@ demo2_priority(void) {
         qs[i] = ll_pkt_q_create(ev_dis, d2_tagged_cbk, d2_prios[i], noop_free);
         CHECK(qs[i], "q%d", i);
     }
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     char expected[LL_TASK_PRIORITY_MAX + 1];
     for (int i = 0; i < d2_n_prios; i++) expected[i] = (char)('0' + i);
@@ -358,7 +359,7 @@ demo3_mpsc_stress(void) {
         d3_q[q] = ll_pkt_q_create(ev_dis, d3_cbk, prio_cycle[q % 6], noop_free);
         CHECK(d3_q[q], "q%d", q);
     }
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     std::vector<uint64_t> retries(d3_n_producers, 0);
     std::vector<std::thread> producers;
@@ -442,7 +443,7 @@ demo4_wait_signal(void) {
     CHECK(ev_dis, "create");
     ll_pkt_q_t *q = ll_pkt_q_create(ev_dis, d4_cbk, LL_TASK_PRIORITY_HIGH, noop_free);
     CHECK(q, "q");
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     usleep(150 * 1000);
     CHECK(ev_dis->sleeping.load(), "dispatcher should be sleeping (not spinning)");
@@ -541,7 +542,7 @@ demo5_delete_under_load(void) {
     CHECK(ev_dis, "create");
     ll_pkt_q_t *q = ll_pkt_q_create(ev_dis, d5_cbk, LL_TASK_PRIORITY_HIGH, d5_free);
     CHECK(q, "q");
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     std::vector<std::thread> producers;
     for (int p = 0; p < n_producers; p++) {
@@ -659,7 +660,7 @@ demo6_round_robin(void) {
     ll_pkt_q_t *blocker = ll_pkt_q_create(ev_dis, d6_blocker_cbk,
                                           LL_TASK_PRIORITY_CRITICAL, noop_free);
     CHECK(blocker, "blocker");
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     CHECK(ll_pkt_q_enqueue(ev_dis, blocker, dummy, sizeof(dummy)), "blk enq");
     CHECK(wait_until(d6_blk_run, true, 2.0), "blocker");
@@ -734,7 +735,7 @@ demo7_capacity_drops(void) {
     CHECK(ev_dis, "create");
     ll_pkt_q_t *q = ll_pkt_q_create(ev_dis, d7_cbk, LL_TASK_PRIORITY_HIGH, noop_free);
     CHECK(q, "q");
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     static char pkt[] = "x";
     CHECK(ll_pkt_q_enqueue(ev_dis, q, pkt, sizeof(pkt)), "first");
@@ -802,7 +803,7 @@ demo8_yield_reschedule(void) {
     CHECK(ev_dis, "create");
     ll_pkt_q_t *q = ll_pkt_q_create(ev_dis, d8_cbk, LL_TASK_PRIORITY_HIGH, noop_free);
     CHECK(q, "q");
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     std::vector<uint64_t> retries(n_producers, 0);
     std::vector<std::thread> producers;
@@ -881,7 +882,7 @@ demo9_many_queues(void) {
     ll_pkt_q_t *overflow = ll_pkt_q_create(ev_dis, d9_cbk);
     CHECK(!overflow, "expected create failure at MAX+1");
 
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     std::vector<std::thread> producers;
     const int n_prod = scaled(4);
@@ -970,7 +971,7 @@ demo10_self_delete(void) {
     CHECK(ev_dis, "create");
     ll_pkt_q_t *q = ll_pkt_q_create(ev_dis, d10_cbk, LL_TASK_PRIORITY_HIGH, d10_free);
     CHECK(q, "q");
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     std::vector<std::thread> producers;
     for (int p = 0; p < n_producers; p++) {
@@ -1042,7 +1043,7 @@ demo11_passive_queue(void) {
     ll_pkt_q_t *active = ll_pkt_q_create(ev_dis, d11_active_cbk,
                                          LL_TASK_PRIORITY_LOW, noop_free);
     CHECK(passive && active, "create");
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     static char pkt[] = "p";
     for (int i = 0; i < n_passive; i++) {
@@ -1164,7 +1165,7 @@ demo12_primed_arg_autofree(void) {
     ll_pkt_q_t *q = ll_pkt_q_create(ev_dis, d12_arg_only_cbk,
                                     LL_TASK_PRIORITY_HIGH, d12_track_free);
     CHECK(q, "q");
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     for (int i = 0; i < n_pkts; i++) {
         char *pkt = (char *)malloc(16);
@@ -1280,6 +1281,100 @@ demo12_primed_arg_autofree(void) {
 }
 
 /* ====================================================================== */
+/* Demo 13 : Poll mode                                                     */
+/* ====================================================================== */
+
+static std::atomic<uint64_t> d13_rcvd(0);
+
+static void
+d13_cbk(ll_event_dispatcher_t *ev_dis, void *arg, uint32_t arg_size) {
+
+    (void)arg; (void)arg_size;
+    uint32_t sz;
+    while (ll_task_get_next_pkt(ev_dis, &sz)) d13_rcvd++;
+}
+
+/* CPU time burnt so far by the dispatcher thread. */
+static double
+d13_thread_cpu_sec(ll_event_dispatcher_t *ev_dis) {
+
+    clockid_t cid;
+    struct timespec ts;
+    CHECK(pthread_getcpuclockid(ev_dis->thread, &cid) == 0, "cpuclockid");
+    CHECK(clock_gettime(cid, &ts) == 0, "clock_gettime");
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void
+demo13_poll_mode(void) {
+
+    const int n_producers = 4;
+    const int pkts_per_producer = scaled(20000);
+    const uint64_t expected = (uint64_t)n_producers * pkts_per_producer;
+    static char pkt[] = "poll";
+
+    printf("\n=== Demo 13 : Poll mode (%d producers x %d pkts) ===\n",
+           n_producers, pkts_per_producer);
+
+    d13_rcvd = 0;
+
+    ll_event_dispatcher_t *ev_dis = ll_event_dispatcher_create("demo13");
+    CHECK(ev_dis, "create");
+    ll_pkt_q_t *q = ll_pkt_q_create(ev_dis, d13_cbk, LL_TASK_PRIORITY_HIGH, noop_free);
+    CHECK(q, "q");
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_POLL);
+
+    /* Idle: must keep spinning, never block. */
+    double wall_before = now_sec();
+    double cpu_before = d13_thread_cpu_sec(ev_dis);
+    for (int i = 0; i < 200; i++) {
+        CHECK(!ev_dis->sleeping.load(), "poll mode must never sleep");
+        usleep(1000);
+    }
+    double idle_cpu = d13_thread_cpu_sec(ev_dis) - cpu_before;
+    double idle_wall = now_sec() - wall_before;
+    CHECK(idle_cpu > 0.02, "not polling: idle cpu time only %.4f s", idle_cpu);
+    CHECK(ev_dis->ev_dis_state.load() == LL_EV_DIS_IDLE, "state should be IDLE");
+
+    /* Work is picked up without a single signal. */
+    std::vector<std::thread> producers;
+    for (int p = 0; p < n_producers; p++) {
+        producers.emplace_back([=]() {
+            for (int i = 0; i < pkts_per_producer; i++) {
+                while (!ll_pkt_q_enqueue(ev_dis, q, pkt, sizeof(pkt))) {
+                    sched_yield();
+                }
+            }
+        });
+    }
+    for (auto &t : producers) t.join();
+    CHECK(wait_for(d13_rcvd, expected, 30.0), "received %lu / %lu",
+          (unsigned long)d13_rcvd.load(), (unsigned long)expected);
+
+    CHECK(ll_pkt_q_enqueue_sync(ev_dis, q, pkt, sizeof(pkt)), "enqueue_sync");
+    CHECK(d13_rcvd.load() == expected + 1, "sync pkt not processed");
+    CHECK(ev_dis->signal_sent_cnt.load() == 0, "poll mode sent %u signals",
+          ev_dis->signal_sent_cnt.load());
+
+    /* pkt_q deletion is served while polling. */
+    pkt_q_destroy_free(q);
+
+    /* Stop, then restart the same dispatcher in event mode: it must block. */
+    ll_event_dispatcher_stop(ev_dis);
+    q = ll_pkt_q_create(ev_dis, d13_cbk, LL_TASK_PRIORITY_HIGH, noop_free);
+    CHECK(q, "q after restart");
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
+    CHECK(wait_until(ev_dis->sleeping, true, 2.0), "event mode should sleep");
+    CHECK(ll_pkt_q_enqueue(ev_dis, q, pkt, sizeof(pkt)), "enq in event mode");
+    CHECK(wait_for(d13_rcvd, expected + 2, 2.0), "event mode pkt not received");
+
+    pkt_q_destroy_free(q);
+    ll_event_dispatcher_destroy(ev_dis);
+    printf("    received %lu pkts, 0 signals, idle cpu=%.0f%%  PASS\n",
+           (unsigned long)(expected + 1), idle_cpu / idle_wall * 100);
+}
+
+/* ====================================================================== */
 
 int
 main(int argc, char **argv) {
@@ -1304,6 +1399,7 @@ main(int argc, char **argv) {
     if (!only || only == 10) demo10_self_delete();
     if (!only || only == 11) demo11_passive_queue();
     if (!only || only == 12) demo12_primed_arg_autofree();
+    if (!only || only == 13) demo13_poll_mode();
 
     printf("\nAll requested demos passed (scale=%d).\n", g_scale);
     return 0;

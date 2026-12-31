@@ -12,11 +12,13 @@
 #include <rte_spinlock.h>
 
 #include "../../libs/Numa/Numa.h"
+#include "../../libs/EventDispatcher/PubLockLessEvDis.h"
 #include "../dp_ctx.h"
 #include "dp_intf.h"
 
 #define MAX_PORTS_PER_CPU 16
 #define DP_RX_BURST_SIZE  32
+#define DP_TX_BURST_SIZE  32
 
 extern dp_ctx_t dp_ctx;
 extern int cprintf (const char *format, ...);
@@ -27,8 +29,16 @@ typedef struct cpu_port_map_ {
     uint8_t numa_node_id;
     uint16_t port_ids[MAX_PORTS_PER_CPU];
     uint16_t port_count;
+    bool running;       /* RX worker thread launched on cpu_id */
 
 } cpu_port_map_t;
+
+typedef struct cpu_tx_port_map_ {
+
+    uint8_t cpu_id;     /* 0 : no TX worker on this node */
+    uint8_t numa_node_id;
+
+} cpu_tx_port_map_t;
 
 /*
  * Build a mapping of CPU -> assigned port IDs.
@@ -40,10 +50,17 @@ typedef struct cpu_port_map_ {
  *      one CPU, and a node's ports are spread as evenly as possible over
  *      that node's CPUs. Ports on a node with no eligible CPU go to the
  *      least loaded CPU on another node.
- *   4. Exclude core 0 (reserved for control plane) from port assignment.
+ *   4. Exclude from port assignment :
+ *        - core 0 (reserved for CP/DP mgmt threads), unless it is the only
+ *          core of its NUMA node
+ *        - the core running the TX worker of the node, as per tx_map
  *      On a single-core machine there is no choice : all physical ports,
  *      irrespective of their NUMA node, are mapped to that single core.
  *   5. Return the resulting cpu_port_map_t array (caller must free it).
+ *
+ * In-params:
+ *   tx_map, tx_map_count – TX worker core of each NUMA node, as returned by
+ *                    DPDK_run_TX_Worker_Threads (indexed by NUMA node id).
  *
  * Out-params:
  *   map_count_out  – number of entries in the returned array (one per CPU
@@ -59,7 +76,10 @@ cpu_id_cmp (const void *a, const void *b) {
 }
 
 static cpu_port_map_t *
-Linux_dpdk_build_cpu_port_map(dp_ctx_t *dp_ctx, uint16_t *map_count_out) {
+Linux_dpdk_build_cpu_port_map(dp_ctx_t *dp_ctx,
+                              const cpu_tx_port_map_t *tx_map,
+                              uint8_t tx_map_count,
+                              uint16_t *map_count_out) {
 
     *map_count_out = 0;
 
@@ -154,12 +174,18 @@ Linux_dpdk_build_cpu_port_map(dp_ctx_t *dp_ctx, uint16_t *map_count_out) {
 
         for (uint8_t node = 0; node < numa_node_count; node++) {
 
+            uint8_t tx_cpu = (tx_map && node < tx_map_count) ? tx_map[node].cpu_id : 0;
+
             for (uint8_t c = 0; c < numa_cpu_count[node]; c++) {
 
                 uint8_t cpu_id = numa_cpus[node][c];
 
-                /* Step 4 : Exclude core 0, reserved for control plane */
-                if (cpu_id == 0) continue;
+                /* Step 4 : Exclude core 0, reserved for CP/DP mgmt threads,
+                   unless the node has no other core to offer */
+                if (cpu_id == 0 && numa_cpu_count[node] > 1) continue;
+
+                /* Step 4 : Exclude the core dedicated to the TX worker */
+                if (tx_cpu && cpu_id == tx_cpu) continue;
 
                 cpu_port_map_t *entry = &map[map_count++];
                 entry->cpu_id = cpu_id;
@@ -204,7 +230,7 @@ Linux_dpdk_build_cpu_port_map(dp_ctx_t *dp_ctx, uint16_t *map_count_out) {
                 continue;
             }
 
-            /* No eligible CPU on this node (e.g. it only has core 0) : these
+            /* No eligible CPU on this node (e.g. a CPU-less node) : these
                ports still need a poller, so give each one to the least
                loaded CPU on any other node */
             for (uint8_t p = 0; p < n_ports; p++) {
@@ -264,6 +290,29 @@ dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
 
     int rc = 0;
 
+    if (dp_intf->tx_worker_q) {
+
+                    /* Take the ref count on the pkt since we are handing it off to another thread*/
+        rte_mbuf_refcnt_update(mbuf, 1);
+        /* Queue the packet into worker Queue so that it gets transmitted within 
+            same numa node */
+        if (ll_pkt_q_enqueue (
+                 ll_pkt_q_get_ev_dis(dp_intf->tx_worker_q), 
+                 dp_intf->tx_worker_q, 
+                 (char *)mbuf, 
+                 dp_intf->port_id)) {
+
+            return 0;
+        }
+
+        /* Queue is FULL, take back the ref count*/
+        rte_pktmbuf_free(mbuf);
+
+        /* Drop the pkt */
+        rte_pktmbuf_free(mbuf);
+        return -1;
+    }
+
     /* Atomically claim a ticket from a free-running counter, then derive
        the queue locally. Every thread gets its own private qid, which is
        used for lock, tx and unlock alike. The counter is never wrapped
@@ -283,6 +332,21 @@ dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
     return rc;
 }
 
+static int 
+dpdk_send_xmit_out_no_lock(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
+
+    int rc = 0;
+    uint16_t qid = dp_intf->tx_q_selector;
+
+    rc = rte_eth_tx_burst(dp_intf->port_id, qid, &mbuf, 1);
+    if (unlikely(rc == 0)) {
+        rte_pktmbuf_free(mbuf);
+    }    
+    dp_intf->tx_q_selector++;
+    dp_intf->tx_q_selector = dp_intf->tx_q_selector % dp_intf->dpdk_max_tx_queues;
+    return rc;
+}
+
 /* Flood the pkt out of all physical interfaces except 'port_id'.
  *
  * The mbuf is not copied : the same buffer is sent on every egress port, so
@@ -292,12 +356,13 @@ dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
  * free, the mbuf afterwards. Each egress port gets a reference of its own,
  * which dpdk_send_xmit_out uses up whether the pkt is sent or dropped. */
 static void
-dp_pkt_hard_xmit_flood (struct rte_mbuf *mbuf, uint16_t port_id) {
+dp_pkt_hub_xmit_flood (struct rte_mbuf *mbuf, uint16_t port_id) {
 
     for (uint16_t i = 0; i < DP_MAX_INTF; i++) {
 
         if (i == port_id) continue;
 
+        /* Plain load : intf_table[] does not change once the RX/TX threads run */
         dp_intf_t *dp_intf = dp_ctx.intf_table[i];
         if (!dp_intf) continue;
         if (dp_intf->if_type != DP_INTF_TYPE_PHY) continue;
@@ -355,7 +420,7 @@ dp_pkt_entry_point (struct rte_mbuf *mbuf) {
 
     refresh();
 
-    dp_pkt_hard_xmit_flood (mbuf, port_id);
+    dp_pkt_hub_xmit_flood (mbuf, port_id);
 }
 
 
@@ -402,15 +467,73 @@ dpdk_dp_pkt_entry_thread_function (void *arg) {
     return NULL;
 }
 
+/*
+ * Consolidated report : which cores of each NUMA node run the CP/DP mgmt,
+ * RX and TX threads. Only threads which were actually launched are shown, so
+ * an RX eligible core that got no port to poll is not listed.
+ */
+static void
+dp_print_thread_placement_report (const cpu_port_map_t *rx_map,
+                                  uint16_t rx_map_count,
+                                  const cpu_tx_port_map_t *tx_map,
+                                  uint8_t tx_map_count) {
+
+    uint8_t numa_node_count = system_get_max_numa_node_count();
+
+    cprintf ("\nThread Placement Report :\n");
+    cprintf ("%-6s%-18s%-24s%s\n", "NUMA", "CP/DP Mgmt Core", "RX Cores", "TX Core");
+
+    for (uint8_t node = 0; node < numa_node_count; node++) {
+
+        /* CP and DP event dispatchers are both pinned to core 0 */
+        uint8_t cpus[MAX_CPUS_PER_NUMA];
+        uint8_t cpu_count = system_get_cpus_per_numa_nodes(node, cpus);
+        const char *mgmt = "-";
+
+        for (uint8_t c = 0; c < cpu_count; c++) {
+            if (cpus[c] == 0) mgmt = "0";
+        }
+
+        /* Max 5 chars per CPU : "255, " */
+        char rx[MAX_CPUS_PER_NUMA * 5 + 1] = "-";
+        size_t len = 0;
+
+        for (uint16_t i = 0; i < rx_map_count; i++) {
+
+            if (!rx_map[i].running || rx_map[i].numa_node_id != node) continue;
+            if (len >= sizeof (rx)) break;
+
+            len += snprintf (rx + len, sizeof (rx) - len, "%s%u",
+                             len ? ", " : "", rx_map[i].cpu_id);
+        }
+
+        char tx[32] = "- (Run to Completion)";
+
+        if (tx_map && node < tx_map_count && tx_map[node].cpu_id) {
+            snprintf (tx, sizeof (tx), "%u", tx_map[node].cpu_id);
+        }
+
+        cprintf ("%-6u%-18s%-24s%s\n", node, mgmt, rx, tx);
+    }
+
+    cprintf ("\n");
+}
+
+/* tx_map : return value of DPDK_run_TX_Worker_Threads. RX workers are never
+   placed on a core present in it. May be NULL (no TX workers) */
 void 
-DPDK_PollInterfaces(dp_ctx_t *dp_ctx) {
+DPDK_PollInterfaces(dp_ctx_t *dp_ctx,
+                    const cpu_tx_port_map_t *tx_map,
+                    uint8_t tx_map_count) {
 
     uint16_t map_count = 0;
-    cpu_port_map_t *map = Linux_dpdk_build_cpu_port_map(dp_ctx, &map_count);
+    cpu_port_map_t *map = Linux_dpdk_build_cpu_port_map(dp_ctx, tx_map,
+                                                        tx_map_count, &map_count);
 
     if (!map || map_count == 0) {
 
         cprintf ("\nError : No CPU <--> Port Mapping found\n");
+        dp_print_thread_placement_report (NULL, 0, tx_map, tx_map_count);
         return;
     }
 
@@ -464,12 +587,194 @@ DPDK_PollInterfaces(dp_ctx_t *dp_ctx) {
         /* Name the worker thread : DPDK-C-<cpu-id> (max 15 chars + NUL) */
         snprintf (thread_name, sizeof (thread_name), "DPDK-C-%u", entry->cpu_id);
         pthread_setname_np (dp_thread, thread_name);
+        entry->running = true;
 
         cprintf ("Launched worker thread %s\n", thread_name);
     }
 
     pthread_attr_destroy(&thread_attr);
 
+    dp_print_thread_placement_report (map, map_count, tx_map, tx_map_count);
+
     /* map[] is not freed : each worker thread references its own entry
        for the lifetime of the thread */
+}
+
+/*
+ * Work Queue callback of the TX worker threads.
+ *
+ * One queue serves all ports of a NUMA node, and a flooded mbuf is shared by
+ * several egress ports, so the egress port cannot be read from the mbuf.
+ * Producers must therefore enqueue :
+ *      pkt      = struct rte_mbuf *
+ *      pkt_size = egress DPDK port id (not the pkt length)
+ *
+ * A successful enqueue hands one mbuf reference over to the TX worker.
+ */
+static void
+dp_tx_worker_q_cbk (ll_event_dispatcher_t *ev_dis, void *arg, uint32_t size) {
+
+    uint32_t port_id = size;
+    struct rte_mbuf *mbuf = (struct rte_mbuf *)arg;
+
+    if (!mbuf) return;
+    
+    dp_intf_t *dp_intf = port_id < DP_MAX_INTF ? dp_ctx.intf_table[port_id] : NULL;
+
+    /* The driver frees the mbuf only if it accepted it */
+    if (!dp_intf ) {
+        rte_pktmbuf_free(mbuf); // release ref_count taken by rx_burst( ) API.
+        rte_pktmbuf_free(mbuf); // release ref_count taken by tx_worker_q_cbk( ) API.
+        return;
+    }
+
+    if (dpdk_send_xmit_out_no_lock (dp_intf, mbuf) == 0) {
+        rte_pktmbuf_free(mbuf); // release ref_count taken by tx_worker_q_cbk( ) API.
+        return;
+    }
+
+    /* release ref_count taken by tx_worker_q_cbk( ) API. */
+    rte_pktmbuf_free (mbuf);
+}
+
+
+/* 
+Conventions : 
+NUMA node are designated as NUMA1, NUMA2, NUMA3, ... etc..
+Cores are designated as CXY, where X represent NUMA id, and Y represent Core id (starting from 0 for each NUMA node)
+
+Goal : Choose a dedicated core to run TX thread ( LockLessEvDis thread in POLL mode) for each NUMA node. 
+This is to ensure that TX thread runs on the same NUMA node as the physical ports present on that NUMA node. 
+TX thread would have responsibility to transmit the packets out of the physical ports present on the local NUMA node.
+
+Rules : 
+
+System Configuration	          CP/DP Mgmt Thread	   RX Thread	                 TX Thread
+NUMA1 – 1 Core (C0)	                 C10	           C10	                      Do not run (Run to Completion)
+NUMA1 – 2 Cores (C0, C1)	         C10	           C11	                      Do not run (Run to Completion)
+NUMA1 – 2+ Cores (C0, C1, C2...)	 C10	           C11, C12, …, C1(n-2)	      C1(n-1)
+NUMA2 – 1 Core	                     –	               C20	                      Do not run (Run to Completion)
+NUMA2 – 2 Cores	                     –	               C20	                      C21
+NUMA2 – 2+ Cores	                 –	               C20, C21, …, C2(n-2)	      C2(n-1
+Similarly repeat for NUMA3, NUMA4, … etc..
+
+Consolidate the report which shows on which Numa node, What Cores are running : 
+    1. CP/DP Mgmt Threads
+    2. RX Threads
+    3. TX Threads
+
+    and Print it to convey the user.
+
+Constraints : 
+    1. TX thread should not run on the same core as RX thread or CP/DP Mgmt thread.
+    2. TX thread should run on the same NUMA node as the physical ports present on that NUMA node.
+
+Result : 
+    Each Physical interface dp_intf_t::tx_worker_q is assigned to the TX worker thread of the same NUMA node as the physical port.
+
+Test : 
+    So, run the core / RT / TX allocation as a test case and verify that allocation are as per rules. Check boundary conditions by assuming different number of cores on each NUMA node and verify that allocation is as per rules.
+*/
+
+cpu_tx_port_map_t *
+DPDK_run_TX_Worker_Threads(dp_ctx_t *dp_ctx, uint8_t *count) {
+
+    *count = 0;
+
+    uint8_t numa_node_count = system_get_max_numa_node_count();
+
+    /* One entry per NUMA node. Zeroed, so cpu_id = 0 (no core selected)
+       unless a TX worker is successfully created for the node below */
+    cpu_tx_port_map_t *map =
+        (cpu_tx_port_map_t *) calloc (numa_node_count, sizeof (cpu_tx_port_map_t));
+
+    if (!map) {
+        cprintf ("\nError : TX worker map allocation failed\n");
+        return NULL;
+    }
+
+    for (uint8_t node = 0; node < numa_node_count; node++) {
+
+        cpu_tx_port_map_t *entry = &map[node];
+        entry->numa_node_id = node;
+
+        uint8_t cpus[MAX_CPUS_PER_NUMA];
+        uint8_t cpu_count = system_get_cpus_per_numa_nodes(node, cpus);
+
+        /* Candidate is the highest numbered CPU of the node. The choice is
+           recorded in map[], which DPDK_PollInterfaces consults to keep RX
+           workers off this core */
+        uint8_t tx_cpu = 0;
+        bool has_core0 = false;
+
+        for (uint8_t c = 0; c < cpu_count; c++) {
+            if (cpus[c] == 0) has_core0 = true;
+            if (cpus[c] > tx_cpu) tx_cpu = cpus[c];
+        }
+
+        /* The TX worker must leave at least one core of the node for RX.
+           Core 0 is reserved for CP/DP mgmt threads and does not count, so
+           the node having core 0 needs three cores, any other node needs
+           two. This also guarantees that tx_cpu is never core 0. Nodes with
+           fewer cores transmit from the RX thread (Run to Completion) */
+        uint8_t min_cpus = has_core0 ? 3 : 2;
+
+        if (cpu_count < min_cpus) {
+            cprintf ("NUMA %u : %u CPU(s)%s, TX worker not launched (needs %u), Run to Completion\n",
+                     node, cpu_count, has_core0 ? " including core 0" : "", min_cpus);
+            continue;
+        }
+
+        /* TX worker thread, pinned to the chosen core */
+        char ev_dis_name[32];
+        snprintf (ev_dis_name, sizeof (ev_dis_name), "DP_TX_EV_DIS_%u", node);
+
+        ll_event_dispatcher_t *ev_dis = ll_event_dispatcher_create(ev_dis_name, tx_cpu);
+
+        if (!ev_dis) {
+            cprintf ("\nError : NUMA %u : Failed to create TX worker on CPU %u\n",
+                     node, tx_cpu);
+            continue;
+        }
+
+        /* Work Queue. No free_fn : dp_tx_worker_q_cbk hands the
+           mbufs to the driver, the dispatcher must not free them again */
+        ll_pkt_q_t *tx_worker_q = ll_pkt_q_create(ev_dis,
+                                        dp_tx_worker_q_cbk,
+                                        LL_TASK_PRIORITY_CRITICAL,
+                                        NULL);
+
+        if (!tx_worker_q) {
+            cprintf ("\nError : NUMA %u : Failed to create TX worker queue\n", node);
+            ll_event_dispatcher_destroy(ev_dis);
+            continue;
+        }
+
+        /* Assign the Work Queue to all physical ports of this node */
+        for (int i = 0; i < DP_MAX_INTF; i++) {
+
+            dp_intf_t *dp_intf = dp_ctx->intf_table[i];
+            if (!dp_intf) continue;
+            if (dp_intf->if_type != DP_INTF_TYPE_PHY) continue;
+
+            uint8_t port_node = system_port_get_numa_node(dp_intf->port_id);
+
+            /* Defensive : DPDK reported a node sysfs does not know about */
+            if (port_node >= numa_node_count) port_node = 0;
+            if (port_node != node) continue;
+
+            dp_intf->tx_worker_q = tx_worker_q;
+        }
+
+        /* Start the TX worker thread */
+        ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_POLL);
+
+        entry->cpu_id = tx_cpu;
+        cprintf ("NUMA %u : Launched TX worker %s on CPU %u\n",
+                 node, ev_dis_name, tx_cpu);
+    }
+
+    /* Caller must free */
+    *count = numa_node_count;
+    return map;
 }

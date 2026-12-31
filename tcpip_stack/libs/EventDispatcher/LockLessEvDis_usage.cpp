@@ -97,7 +97,7 @@ main(void) {
         return 1;
     }
 
-    ll_event_dispatcher_run(ev_dis);
+    ll_event_dispatcher_run(ev_dis, LL_EV_DIS_MODE_EVENT);
 
     producer(ev_dis, low_q, 100, 3);
 

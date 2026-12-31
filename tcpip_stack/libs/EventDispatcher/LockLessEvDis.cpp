@@ -196,6 +196,24 @@ ll_ev_dis_wait_for_work(ll_event_dispatcher_t *ev_dis) {
     pthread_mutex_unlock(&ev_dis->ev_dis_mutex);
 }
 
+/*
+ * Poll-mode counterpart of ll_ev_dis_wait_for_work(): never blocks. The caller
+ * loops straight back to re-check stop_req, del_req and the ready queues.
+ *
+ * `sleeping` stays false in this mode, so ll_ev_dis_wakeup() always takes its
+ * fast path and producers never touch the mutex.
+ */
+static void
+ll_ev_dis_poll_idle(ll_event_dispatcher_t *ev_dis) {
+
+    /* Write only on the transition to IDLE: producers read `sleeping`, which
+     * may share this cache line, so storing on every spin would slow them. */
+    if (ev_dis->ev_dis_state.load(std::memory_order_relaxed) != LL_EV_DIS_IDLE) {
+        ev_dis->ev_dis_state.store(LL_EV_DIS_IDLE, std::memory_order_relaxed);
+    }
+    rte_pause();
+}
+
 /* ========================================================================== */
 /*                               Scheduling                                   */
 /* ========================================================================== */
@@ -397,7 +415,11 @@ ll_event_dispatcher_thread(void *arg) {
         pkt_q = ll_event_dispatcher_get_next_pkt_q_to_run(ev_dis);
 
         if (!pkt_q) {
-            ll_ev_dis_wait_for_work(ev_dis);
+            if (ev_dis->mode == LL_EV_DIS_MODE_POLL) {
+                ll_ev_dis_poll_idle(ev_dis);
+            } else {
+                ll_ev_dis_wait_for_work(ev_dis);
+            }
             continue;
         }
 
@@ -478,6 +500,7 @@ ll_event_dispatcher_init(ll_event_dispatcher_t *ev_dis, const char *name,
     ev_dis->app_data = NULL;
     ev_dis->current_pkt_q = NULL;
     ev_dis->thread_running = false;
+    ev_dis->mode = LL_EV_DIS_MODE_EVENT;
     memset(&ev_dis->current_task_start_time, 0,
            sizeof(ev_dis->current_task_start_time));
 
@@ -525,7 +548,8 @@ ll_event_dispatcher_create(const char *name, int core_id) {
 }
 
 void
-ll_event_dispatcher_run(ll_event_dispatcher_t *ev_dis) {
+ll_event_dispatcher_run(ll_event_dispatcher_t *ev_dis,
+                        LL_EV_DISPATCHER_MODE mode) {
 
     pthread_mutex_lock(&ev_dis->ev_dis_mutex);
     if (ev_dis->thread_running) {
@@ -533,6 +557,7 @@ ll_event_dispatcher_run(ll_event_dispatcher_t *ev_dis) {
         return;
     }
     ev_dis->stop_req.store(false);
+    ev_dis->mode = mode;
     ev_dis->thread_running = true;
     pthread_mutex_unlock(&ev_dis->ev_dis_mutex);
 
@@ -611,9 +636,10 @@ ll_scheduler_task_queue(ll_event_dispatcher_t *ev_dis) {
 
     int count = 0;
 
-    printf("Event Dispatcher [%s] : state=%s, sleeping=%d, "
+    printf("Event Dispatcher [%s] : mode=%s, state=%s, sleeping=%d, "
            "signals sent=%u recvd=%u, callbacks executed=%lu\n",
            ev_dis->name,
+           ev_dis->mode == LL_EV_DIS_MODE_POLL ? "POLL" : "EVENT",
            ev_dis->ev_dis_state.load() == LL_EV_DIS_IDLE ? "IDLE" : "TASK_FIN_WAIT",
            (int)ev_dis->sleeping.load(),
            ev_dis->signal_sent_cnt.load(), ev_dis->signal_recv_cnt,
@@ -915,4 +941,10 @@ uint32_t
 ll_ptk_q_drop_count(ll_pkt_q_t *pkt_q) {
 
     return pkt_q->drop_count.load(std::memory_order_relaxed);
+}
+
+ll_event_dispatcher_t *
+ll_pkt_q_get_ev_dis(ll_pkt_q_t *pkt_q) {
+
+    return pkt_q ? pkt_q->ev_dis : NULL;
 }

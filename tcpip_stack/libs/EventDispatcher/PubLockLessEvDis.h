@@ -85,6 +85,23 @@ typedef enum {
 
 } ll_task_priority_t;
 
+/*
+LockLessEvDis thread runs in event mode as of now, that is blocked until work is queued in its internal work queues. I have defined a new new enum LL_EV_DISPATCHER_MODE which defines the two modes. ll_event_dispatcher_run( ) API must accept mode as additional argument. if mode passed is LL_EV_DIS_MODE_POLL , then ev dis thread must poll on its internal queues for the work in infinite loop.
+*/
+/*
+ * What the dispatcher thread does when it has no work.
+ *   LL_EV_DIS_MODE_EVENT : block until a producer signals new work.
+ *   LL_EV_DIS_MODE_POLL  : never block; busy-poll the internal queues. Lowest
+ *                          latency, but uses 100% of its core even when idle,
+ *                          so give the dispatcher a dedicated core_id.
+ */
+typedef enum {
+
+    LL_EV_DIS_MODE_EVENT,
+    LL_EV_DIS_MODE_POLL,
+    
+} LL_EV_DISPATCHER_MODE;
+
 /* ============================ Dispatcher ============================ */
 
 /*
@@ -98,10 +115,13 @@ ll_event_dispatcher_create(const char *name, int core_id = 0);
 
 /*
  * Start the dispatcher consumer thread (pinned to core_id from create).
- * Safe to call once; subsequent calls are no-ops while already running.
+ * mode : block or busy-poll when idle, see LL_EV_DISPATCHER_MODE
+ * Safe to call once; subsequent calls are no-ops while already running (the
+ * mode does not change either). To switch mode, stop and run again.
  */
 void
-ll_event_dispatcher_run(ll_event_dispatcher_t *ev_dis);
+ll_event_dispatcher_run(ll_event_dispatcher_t *ev_dis,
+                        LL_EV_DISPATCHER_MODE mode);
 
 /*
  * Ask the consumer thread to exit and join it.
@@ -223,5 +243,8 @@ ll_pkt_q_count(ll_pkt_q_t *pkt_q);
  */
 uint32_t
 ll_ptk_q_drop_count(ll_pkt_q_t *pkt_q);
+
+ll_event_dispatcher_t *
+ll_pkt_q_get_ev_dis(ll_pkt_q_t *pkt_q);
 
 #endif /* PUB_LOCK_LESS_EV_DIS_H */
