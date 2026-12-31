@@ -285,15 +285,22 @@ done:
 }
 
 
+/* Transmit the pkt out of dp_intf, through the TX worker if it has one.
+ *
+ * The caller keeps its own mbuf reference, whatever the outcome : this function
+ * takes one reference for the transmission, and releases it if the pkt is
+ * dropped. The RX worker thread frees the pkt after datapath processing. */
 static int 
 dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
 
     int rc = 0;
 
+    /* The reference of this transmission. Must be taken before the pkt is
+       visible to the TX worker or the driver, as they release it */
+    rte_mbuf_refcnt_update(mbuf, 1);
+
     if (dp_intf->tx_worker_q) {
 
-                    /* Take the ref count on the pkt since we are handing it off to another thread*/
-        rte_mbuf_refcnt_update(mbuf, 1);
         /* Queue the packet into worker Queue so that it gets transmitted within 
             same numa node */
         if (ll_pkt_q_enqueue (
@@ -305,10 +312,7 @@ dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
             return 0;
         }
 
-        /* Queue is FULL, take back the ref count*/
-        rte_pktmbuf_free(mbuf);
-
-        /* Drop the pkt */
+        /* Queue is FULL, drop the pkt : release the reference taken above */
         rte_pktmbuf_free(mbuf);
         return -1;
     }
@@ -332,6 +336,8 @@ dpdk_send_xmit_out(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
     return rc;
 }
 
+/* Called by the TX worker only. Uses up one mbuf reference : the driver releases
+ * it if it accepts the pkt, else it is released here. */
 static int 
 dpdk_send_xmit_out_no_lock(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
 
@@ -352,9 +358,8 @@ dpdk_send_xmit_out_no_lock(dp_intf_t *dp_intf, struct rte_mbuf *mbuf) {
  * The mbuf is not copied : the same buffer is sent on every egress port, so
  * it must not be modified from here on.
  *
- * Takes over the caller's mbuf reference : the caller must not touch, or
- * free, the mbuf afterwards. Each egress port gets a reference of its own,
- * which dpdk_send_xmit_out uses up whether the pkt is sent or dropped. */
+ * The caller keeps, and later frees, its own mbuf reference.
+ * dpdk_send_xmit_out takes one more for each egress port. */
 static void
 dp_pkt_hub_xmit_flood (struct rte_mbuf *mbuf, uint16_t port_id) {
 
@@ -367,14 +372,13 @@ dp_pkt_hub_xmit_flood (struct rte_mbuf *mbuf, uint16_t port_id) {
         if (!dp_intf) continue;
         if (dp_intf->if_type != DP_INTF_TYPE_PHY) continue;
 
-        rte_mbuf_refcnt_update (mbuf, 1);
         dpdk_send_xmit_out (dp_intf, mbuf);
     }
-
-    /* Release the caller's reference */
-    rte_pktmbuf_free (mbuf);
 }
 
+/* Datapath processing of one pkt. Must not free the mbuf : the RX worker thread
+ * does it when this function returns. Code which needs the mbuf for longer
+ * (e.g. to hand it over to another thread) must take its own reference. */
 static void 
 dp_pkt_entry_point (struct rte_mbuf *mbuf) {
 
@@ -385,23 +389,16 @@ dp_pkt_entry_point (struct rte_mbuf *mbuf) {
        the index into dp_ctx.intf_table (see DPDK_ConfigureInterfaces) */
     uint16_t port_id = mbuf->port;
 
-    if (port_id >= DP_MAX_INTF) {
-        rte_pktmbuf_free(mbuf);
-        return;
-    }
+    if (port_id >= DP_MAX_INTF) return;
 
     dp_intf_t *dp_intf = dp_ctx.intf_table[port_id];
-    if (!dp_intf) {
-        rte_pktmbuf_free(mbuf);
-        return;
-    }
+    if (!dp_intf) return;
 
     /* print the packet recvd on this interface */
     uint32_t pkt_len = rte_pktmbuf_pkt_len(mbuf);
 
     if (rte_pktmbuf_data_len(mbuf) < sizeof (struct rte_ether_hdr)) {
         cprintf ("Error : %s : Invalid pkt len = %u recvd, pkt ignored\n", dp_intf->if_name, pkt_len);
-        rte_pktmbuf_free(mbuf);
         return;
     }
 
@@ -459,6 +456,10 @@ dpdk_dp_pkt_entry_thread_function (void *arg) {
                     
                     mbuf = bufs[i];
                     dp_pkt_entry_point (mbuf);
+
+                    /* Datapath is done with the pkt : release the reference
+                       given by rte_eth_rx_burst */
+                    rte_pktmbuf_free(mbuf);
                 }
             }
         }
@@ -621,20 +622,14 @@ dp_tx_worker_q_cbk (ll_event_dispatcher_t *ev_dis, void *arg, uint32_t size) {
     
     dp_intf_t *dp_intf = port_id < DP_MAX_INTF ? dp_ctx.intf_table[port_id] : NULL;
 
-    /* The driver frees the mbuf only if it accepted it */
-    if (!dp_intf ) {
-        rte_pktmbuf_free(mbuf); // release ref_count taken by rx_burst( ) API.
-        rte_pktmbuf_free(mbuf); // release ref_count taken by tx_worker_q_cbk( ) API.
+    /* No such port : release the reference handed over with the pkt */
+    if (!dp_intf) {
+        rte_pktmbuf_free(mbuf);
         return;
     }
 
-    if (dpdk_send_xmit_out_no_lock (dp_intf, mbuf) == 0) {
-        rte_pktmbuf_free(mbuf); // release ref_count taken by tx_worker_q_cbk( ) API.
-        return;
-    }
-
-    /* release ref_count taken by tx_worker_q_cbk( ) API. */
-    rte_pktmbuf_free (mbuf);
+    /* Uses up the reference handed over, whether the pkt is sent or dropped */
+    dpdk_send_xmit_out_no_lock (dp_intf, mbuf);
 }
 
 
